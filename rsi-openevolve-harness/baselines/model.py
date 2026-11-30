@@ -14,6 +14,23 @@ for _name in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
     os.environ[_name] = str(_THREADS)
 import numpy as np
 
+from .drift_adapter import (
+    FORMAT_ADAPTER,
+    adapter_from_arrays_and_spec,
+    adapter_predict_proba,
+    adapter_to_arrays_and_spec,
+    expected_adapter_array_names,
+    validate_adapter,
+)
+from .c_reg_adapter import (
+    FORMAT_REG_ADAPTER,
+    expected_reg_adapter_array_names,
+    reg_adapter_from_arrays_and_spec,
+    reg_adapter_predict,
+    reg_adapter_to_arrays_and_spec,
+    validate_reg_adapter,
+)
+
 PARAMETERS = ("w1", "b1", "w2", "b2")
 FORMAT = "contest.cpu-mlp.v1"
 MAX_CHECKPOINT_BYTES = 16 * 1024 * 1024
@@ -40,6 +57,8 @@ class Model:
         self.mean = x.mean(axis=0)
         self.scale = x.std(axis=0)
         self.scale[self.scale < 1e-12] = 1
+        self.adapter = None
+        self.reg_adapter = None
         self.meta = {"format": FORMAT, "device": "cpu", "task": task, "paths": paths,
                      "classes": list(classes), "hidden": hidden, "seed": seed, "epochs": 0, "steps": 0,
                      "learning_rate": learning_rate, "batch_size": batch_size, "parameter_count": count,
@@ -49,7 +68,17 @@ class Model:
 
     def validate(self):
         m = self.meta
-        if m.get("format") != FORMAT or m.get("device") != "cpu" or m.get("task") not in ("classification", "regression"):
+        adapter = getattr(self, "adapter", None)
+        reg_adapter = getattr(self, "reg_adapter", None)
+        if adapter is not None and reg_adapter is not None:
+            raise ValueError("checkpoint cannot attach both classification and regression adapters")
+        if adapter is not None:
+            expected_fmt = FORMAT_ADAPTER
+        elif reg_adapter is not None:
+            expected_fmt = FORMAT_REG_ADAPTER
+        else:
+            expected_fmt = FORMAT
+        if m.get("format") != expected_fmt or m.get("device") != "cpu" or m.get("task") not in ("classification", "regression"):
             raise ValueError("unsupported checkpoint")
         for name in ("seed", "epochs", "steps", "hidden", "batch_size", "parameter_count"):
             if type(m.get(name)) is not int or m[name] < 0:
@@ -85,6 +114,10 @@ class Model:
             raise ValueError("checkpoint normalization invalid")
         if any(np.any(value < 0) for value in self.second.values()):
             raise ValueError("invalid Adam second moment")
+        if adapter is not None:
+            validate_adapter(adapter, m)
+        if reg_adapter is not None:
+            validate_reg_adapter(reg_adapter, m)
 
     def normalized(self, x):
         if x.ndim != 2 or x.shape[1] != len(self.meta["paths"]) or not np.all(np.isfinite(x)):
@@ -153,15 +186,42 @@ class Model:
     def predict(self, x):
         _, logits = self.forward(self.normalized(x))
         if self.meta["task"] == "classification":
+            if getattr(self, "adapter", None) is not None:
+                return adapter_predict_proba(self.adapter, x, logits)
             logits -= logits.max(axis=1, keepdims=True)
             result = np.exp(logits)
             return result / result.sum(axis=1, keepdims=True)
+        if getattr(self, "reg_adapter", None) is not None:
+            return reg_adapter_predict(self.reg_adapter, x, logits, self.meta)
         return np.maximum(0, logits[:, 0] * self.meta["target_scale"] + self.meta["target_mean"])
 
     def save(self, path):
+        adapter = getattr(self, "adapter", None)
+        reg_adapter = getattr(self, "reg_adapter", None)
+        if adapter is not None and reg_adapter is not None:
+            raise ValueError("checkpoint cannot attach both classification and regression adapters")
+        if adapter is not None:
+            self.meta["format"] = FORMAT_ADAPTER
+            adapter_arrays, adapter_spec = adapter_to_arrays_and_spec(adapter)
+            self.meta["adapter_spec"] = adapter_spec
+            self.meta.pop("reg_adapter_spec", None)
+            self.meta["total_parameter_count"] = validate_adapter(adapter, self.meta)
+        elif reg_adapter is not None:
+            self.meta["format"] = FORMAT_REG_ADAPTER
+            adapter_arrays, reg_spec = reg_adapter_to_arrays_and_spec(reg_adapter)
+            self.meta["reg_adapter_spec"] = reg_spec
+            self.meta.pop("adapter_spec", None)
+            self.meta["total_parameter_count"] = validate_reg_adapter(reg_adapter, self.meta)
+        else:
+            self.meta["format"] = FORMAT
+            self.meta.pop("adapter_spec", None)
+            self.meta.pop("reg_adapter_spec", None)
+            self.meta.pop("total_parameter_count", None)
+            adapter_arrays = {}
         self.validate()
         arrays = {**self.params, **{"adam_first_" + k: v for k, v in self.first.items()},
                   **{"adam_second_" + k: v for k, v in self.second.items()}, "mean": self.mean, "scale": self.scale,
+                  **adapter_arrays,
                   "metadata": np.array(json.dumps(self.meta, sort_keys=True, separators=(",", ":"), allow_nan=False))}
         # Fixed ZIP metadata avoids changing the identity solely because of wall-clock time.
         with Path(path).open("xb") as stream, zipfile.ZipFile(stream, "w", compression=zipfile.ZIP_STORED) as archive:
@@ -177,21 +237,49 @@ class Model:
         path = Path(path)
         if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_CHECKPOINT_BYTES:
             raise ValueError("checkpoint must be a regular file no larger than 16 MiB")
-        expected = {*PARAMETERS, *("adam_first_" + k for k in PARAMETERS), *("adam_second_" + k for k in PARAMETERS), "mean", "scale", "metadata"}
+        base_expected = {*PARAMETERS, *("adam_first_" + k for k in PARAMETERS), *("adam_second_" + k for k in PARAMETERS), "mean", "scale", "metadata"}
+        base_files = {name + ".npy" for name in base_expected}
         with zipfile.ZipFile(path) as archive:
             names = [entry.filename for entry in archive.infolist()]
-            if len(names) != len(expected) or set(names) != {name + ".npy" for name in expected} or sum(e.file_size for e in archive.infolist()) > MAX_CHECKPOINT_BYTES:
+            if (
+                len(names) != len(set(names))
+                or sum(e.file_size for e in archive.infolist()) > MAX_CHECKPOINT_BYTES
+                or not base_files.issubset(names)
+            ):
                 raise ValueError("invalid checkpoint archive")
         with np.load(path, allow_pickle=False) as arrays:
-            model = cls.__new__(cls)
             metadata = arrays["metadata"]
             if metadata.ndim != 0 or metadata.dtype.kind != "U":
                 raise ValueError("invalid checkpoint metadata")
-            model.meta = json.loads(str(metadata))
+            meta = json.loads(str(metadata))
+            fmt = meta.get("format")
+            if fmt == FORMAT:
+                expected = base_expected
+            elif fmt == FORMAT_ADAPTER:
+                spec = meta.get("adapter_spec")
+                if not isinstance(spec, dict):
+                    raise ValueError("missing adapter_spec")
+                expected = base_expected | expected_adapter_array_names(spec)
+            elif fmt == FORMAT_REG_ADAPTER:
+                spec = meta.get("reg_adapter_spec")
+                if not isinstance(spec, dict):
+                    raise ValueError("missing reg_adapter_spec")
+                expected = base_expected | expected_reg_adapter_array_names(spec)
+            else:
+                raise ValueError("unsupported checkpoint")
+            if set(names) != {name + ".npy" for name in expected}:
+                raise ValueError("invalid checkpoint archive")
+            model = cls.__new__(cls)
+            model.meta = meta
             model.params = {k: arrays[k].copy() for k in PARAMETERS}
             model.first = {k: arrays["adam_first_" + k].copy() for k in PARAMETERS}
             model.second = {k: arrays["adam_second_" + k].copy() for k in PARAMETERS}
             model.mean, model.scale = arrays["mean"].copy(), arrays["scale"].copy()
+            model.adapter = adapter_from_arrays_and_spec(arrays, meta["adapter_spec"]) if fmt == FORMAT_ADAPTER else None
+            model.reg_adapter = (
+                reg_adapter_from_arrays_and_spec(arrays, meta["reg_adapter_spec"])
+                if fmt == FORMAT_REG_ADAPTER else None
+            )
         model.validate()
         return model
 

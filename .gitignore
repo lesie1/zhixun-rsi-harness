@@ -1,1 +1,9 @@
 /experiments
+__pycache__/
+*.pyc
+*.pyo
+*.tar
+*.tar.xz
+*.npz
+*.jsonl
+rsi-openevolve-harness/contest/build/

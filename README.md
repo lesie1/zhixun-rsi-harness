@@ -1,35 +1,47 @@
-# 智训引擎 · 工业模型自进化系统 —— 源代码包说明
+# 智训引擎 · 工业模型自进化系统 —— 最终版源代码仓（`zhixun-rsi:a6-b7-c-supported`）
 
-## 目录
+本仓库存放第二届北京市大学生“人工智能+”创新大赛（赛题 9：智训引擎——工业制造场景下的模型训练与超参数优化）最终定稿镜像 **`zhixun-rsi:a6-b7-c-supported`**（对应 `A6-B7-C-supported.tar`，2026-11-30 第 8 次平台试运行）的完整源代码、离线研发工具链与演进文档。
+
+> 最终镜像二进制产物 `A6-B7-C-supported.tar`（`194,312,192` bytes，SHA256 `a05f81516ab952b6bff1f0490b605547a266cb3bc05180e806899e9e7ddd61e7`）超过 Git 单文件 100 MB 上限，已发布在本仓库 **GitHub Releases (`final-20261130`)** 中，下载后可直接 `docker load -i A6-B7-C-supported.tar` 加载。
+
+## 最终版三任务平台隐藏测试实测（14,773 条隐藏样本，30 轮合计 42,064 Token）
+
+| 任务 | 路由实现 | 初次正式评测（`v1.4`） | **最终定稿版（`a6-b7-c-supported`）** | 相对初次提升 |
+| :--- | :--- | :---: | :---: | :---: |
+| **A · 气体识别**（4,886 条） | `image6`（v1.6 双视角漂移不变适配器） | Macro-F1 `0.8846` / Acc `0.8901` | **Macro-F1 `0.9296` / Acc `0.9312`** | **`+4.50` pp** |
+| **B · 轴承寿命**（200 条） | `image7_submission`（v1.7 三桶回放 + q40 去注水） | RMSE `91.24` / MAE `67.54` 分钟 | **RMSE `59.92` / MAE `45.80` 分钟** | **`-34.32%`** |
+| **C · 发动机寿命**（9,687 条） | `current_c`（6 工况残差小网络 + 支持域校准） | RMSE `56.48` / NASA `8.09×10¹⁰` | **RMSE `52.54` / MAE `37.89` / NASA `3.66×10⁹`** | **`-6.98%`（NASA `-95.5%`）** |
+
+## 目录结构
 
 | 路径 | 内容 |
 | --- | --- |
-| `rsi-openevolve-harness/contest/` | **比赛镜像入口（v1.4）**：`contest_submission.py`（SDK 的 `train(rnd)` / `predict`，含 A 同期校准候选 `same_period`、B 新样本按需训练与验收、C 有限动作智能体接入）、`c_agent/`（C 任务 12 动作智能体）、`Dockerfile`、`build_context.sh`、`build_image_nodocker.py`、端到端测试 `test_contest_submission.py`、候选策略 `policies/policy_pick.py` 及 `CHANGES_v1.1.md`–`CHANGES_v1.4.md` |
-| `rsi-openevolve-harness/harness/` | 冻结的续训 runner（与官方续训逐字节一致）、评测与指标、验收门（配对 bootstrap）、详细反馈、划分、ACE 适配 |
-| `rsi-openevolve-harness/baselines/` | 官方 NumPy MLP 基线代码（模型、数据读取、训练、预测） |
-| `rsi-openevolve-harness/team_sim/` | B 任务数据流模拟器（12 根公开轴承轮换、10 轮、四种给法）、v3 更新规则、SwanLab 补录脚本见 `scripts/swanlab_backfill.py` |
-| `rsi-openevolve-harness/team_ace/`、`team_loop/`、`team_gas/`、`team_adapt/`、`team_split/` | ACE 经验库适配、逐批循环、气体任务回放、划分工具 |
+| `rsi-openevolve-harness/contest/` | **最终比赛镜像入口（`zhixun-rsi:a6-b7-c-supported`）**：顶层三路路由 `contest_submission.py`、最终镜像完整源码树 `app_final/`（含 `image6/`、`image7_submission.py`、`current_c/`、`rsi/`）、`Dockerfile`、`build_context.sh`、`build_image_nodocker.py`、端到端测试 `test_contest_submission.py` 及 `CHANGES_v1.1.md`–`CHANGES_v1.8.md`、`CHANGES_final_a6_b7_c_supported.md` |
+| `rsi-openevolve-harness/baselines/` | 官方 NumPy MLP 基线与显式保函数迁移扩展（`drift_adapter.py`、`c_reg_adapter.py`、`model.py`、`data.py`） |
+| `rsi-openevolve-harness/harness/` | 冻结续训 runner、指标、向量化配对 bootstrap 验收门、A 漂移适配器引擎（`a_drift_adapter.py`）、C 工况残差校准引擎（`c_reg_adapter.py`） |
+| `rsi-openevolve-harness/team_sim/` | B 任务数据流模拟器（12 根公开轴承轮换 × 10 轮）、目标截断策略、SwanLab 补录脚本见 `scripts/swanlab_backfill.py` |
+| `rsi-openevolve-harness/team_ace/`、`team_loop/`、`team_gas/`、`team_adapt/`、`team_split/` | 离线研发期 ACE 经验库适配、逐批循环、气体任务回放与划分工具 |
 | `rsi-openevolve-harness/third_party/openevolve/` | OpenEvolve 0.4.1（commit 3e72b5b，Apache-2.0，原 LICENSE 保留），仅扩展 `process_parallel.py` |
-| `rsi-openevolve-harness/docs/` | 钩子约定、反馈、ACE、划分、模拟器、补录、各次修改记录 |
-| `experiments/L/` | A 任务（气体）ACE/规划器实验代码与协议（v19–v37、walk-forward） |
-| `experiments/Y/` | C 任务（发动机）开发配置、种子策略、搜索脚本、框架检查 |
+| `rsi-openevolve-harness/docs/` | 钩子约定、反馈、ACE、划分、模拟器、补录与各阶段修改记录 |
 
 ## 不包含的内容
 
-- 数据集（官方数据包另行发放；镜像运行时由平台挂载 `/data`）、隐藏测试数据、模型权重与检查点、运行产物。
-- 任何密钥：PyTRiO / SwanLab / OpenAI 兼容接口的密钥只放环境变量或平台密钥栏。打包时按文件名和内容（`sk-…`、`api_key=…` 等）扫描，命中的文件已剔除。
-- 比赛 SDK（`contest_harness` 1.0.4，由组委会提供，构建镜像时从 SDK 目录复制）。
+- 官方数据集与隐藏测试数据（镜像运行时由平台只读挂载 `/data`）、模型权重与检查点（`.npz`）、二进制 `.tar` 镜像（请前往 Releases 下载）。
+- 任何 API 密钥或凭据（推送前经全仓正则扫描确认 0 密钥泄露）。
+- 比赛 SDK（`contest_harness` 1.0.4，由组委会提供，构建镜像时从 SDK 目录安装）。
 
-## 怎么运行
+## 复现构建与验证命令
 
 ```bash
 python3 -m pip install numpy==1.26.4
-# harness 测试（设置官方数据包位置后运行依赖数据的测试）
-HARNESS_DATA_A=… HARNESS_DATA_B=… HARNESS_DATA_C=… python3 -m unittest discover -s tests
-# 比赛镜像：组装构建目录、端到端测试（SDK 自带平台替身，不调用真实模型）、构建镜像
+# 1. 组装最终版 Docker 构建上下文（需提供官方 contest-harness-sdk-1.0.4 目录）
+cd rsi-openevolve-harness
 contest/build_context.sh <SDK 目录>
-APP_DIR=contest/build/app SDK_DIR=<SDK 目录> DATA_DIR=<cpu-baselines-20261110-v1> python3 contest/test_contest_submission.py
-docker build -t zhixun-rsi:v1.4 contest/build && docker save zhixun-rsi:v1.4 -o zhixun-rsi-v1.4.tar
+# 2. 构建并导出最终镜像
+docker build -t zhixun-rsi:a6-b7-c-supported contest/build
+docker save zhixun-rsi:a6-b7-c-supported -o A6-B7-C-supported.tar
+# 3. 运行单元测试
+python3 -m unittest discover -s tests -p 'test_gas_*.py' -v
 ```
 
 ## 开源组件与许可证

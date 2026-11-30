@@ -77,6 +77,40 @@ def probability_better(task, name, expected, challenger, incumbent, num_classes,
     return (wins + 0.5 * ties) / resamples
 
 
+def gas_bootstrap_probabilities(expected, pool, resamples, seed):
+    """Paired sample bootstrap for A's six-class macro F1; use the same draws for every comparison."""
+    classes = 6
+    truth = np.asarray(expected, dtype=np.int64)
+    n = len(truth)
+    pair_codes = {name: classes * truth + np.asarray(pred, dtype=np.int64) for name, pred in pool.items()}
+    wins = {name: 0.0 for name in pool if name != "parent"}
+    if not wins:
+        return {}
+    rng = np.random.default_rng(seed)
+    # Bound temporary arrays even if future rounds release many more rows.
+    block = max(1, min(32, 65536 // n))
+    for start in range(0, resamples, block):
+        count = min(block, resamples - start)
+        # Keep the legacy generator's call shape and order, including odd sample counts.
+        rows = np.stack([rng.integers(0, n, n) for _ in range(count)])
+        offsets = (np.arange(count) * classes**2)[:, None]
+
+        def scores(codes):
+            bins = np.bincount((codes[rows] + offsets).ravel(), minlength=count * classes**2)
+            matrices = bins.reshape(count, classes, classes)
+            denominator = matrices.sum(axis=1) + matrices.sum(axis=2)
+            observed = denominator != 0
+            f1 = np.zeros(denominator.shape, dtype=np.float64)
+            np.divide(2 * matrices.diagonal(axis1=1, axis2=2), denominator, out=f1, where=observed)
+            return f1.sum(axis=1) / observed.sum(axis=1)
+
+        parent = scores(pair_codes["parent"])
+        for name in wins:
+            candidate = scores(pair_codes[name])
+            wins[name] += np.count_nonzero(candidate > parent) + 0.5 * np.count_nonzero(candidate == parent)
+    return {name: float(value / resamples) for name, value in wins.items()}
+
+
 def decide(context, candidate_model=None, resamples=2000, seed=42):
     """Run the gate. `candidate_model` may be None (then only reference vs parent is decided)."""
     data, meta = context.load_gate()

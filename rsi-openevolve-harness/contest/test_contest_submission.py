@@ -84,10 +84,11 @@ def fake_model(agree, planner_reply=None):
 class ContestImageTest(unittest.TestCase):
     def env(self, tmp):
         extra = os.environ.get("EXTRA_PYTHONPATH", "")      # e.g. the image layer's site-packages
-        env = dict(os.environ, PYTHONPATH=":".join(p for p in (extra, str(SDK), str(APP)) if p),
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join(p for p in (extra, str(SDK), str(APP)) if p),
                    CONTEST_SUBMISSION="contest_submission",
                    CONTEST_WORK=str(tmp / "work"), CONTEST_PREVIOUS=str(tmp / "previous"),
                    OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1")
+        env.pop("ARS_A_DRIFT_ADAPTER", None)  # Exercise the image default independently of the host shell.
         return env
 
     def test_describe(self):
@@ -130,52 +131,40 @@ class ContestImageTest(unittest.TestCase):
         for key in TASKS:
             with self.subTest(task=key):
                 record, host = self.run_round(key)
-                if key == "C":                                      # the C agent: one planner call per turn
-                    self.assertTrue(1 <= len(host.raw_messages) <= C_STEPS)
-                    self.check_c_agent_record(record)
-                else:
-                    self.assertEqual(len(host.raw_messages), 1)    # exactly one model call
+                self.assertEqual(len(host.raw_messages), 1)    # exactly one model call
+                if key == "C":
+                    cfg = record["configuration"]
+                    self.assertEqual(sorted(cfg["candidates"]), ["continue", "parent", "pick", "tail_pick"])
+                    self.assertIn("nasa_guard", cfg)
+                    self.assertEqual(cfg["choice"], "tail_pick")
                 print(f"{key}: selected {record['selected_artifact_id']}; {record['reason'][:300]}", file=sys.stderr)
 
-    def check_c_agent_record(self, record):
-        config = record["configuration"]
-        self.assertEqual(config["agent"], "C_agent_delivery_20261127")
-        self.assertEqual(config["judged_on"], "c_agent_gate_split")
-        self.assertTrue(1 <= len(config["steps"]) <= C_STEPS)
-        self.assertIn(config["decision"], ("adopt_candidate", "adopt_reference", "keep_parent"))
-        self.assertGreater(config["gate"]["rows"], 0)
-        self.assertIn("candidate_vs_parent", config["gate"]["comparisons"])
-        if config["decision"] == "keep_parent":
-            self.assertEqual(record["selected_artifact_id"], "baseline-C")
-        else:
-            self.assertEqual(record["selected_artifact_id"], "model-test-1")
-        self.assertIn("C 智能体本轮实验", record["reason"])
-        print(f"\nC agent: {[(s['action'], s['select_rmse'], s['decision']) for s in config['steps']]}; "
-              f"gate {config['gate']['rmse']} -> {config['decision']}", file=sys.stderr)
-        return config
-
-    def test_c_agent_invalid_replies_still_finish(self):
-        """Qwen answering with something that is not a menu action: every turn is recorded as invalid, nothing is
-        trained by the agent, and the round still ends through the final gate."""
+    def test_c_round2_silent_skip_no_training(self):
+        """v1.7 C: round 2 with no new training rows skips training and keeps parent."""
         if "C" not in TASKS:
             self.skipTest("C not selected")
-        record, host = self.run_round("C", planner_reply="我觉得应该多训练几轮")
-        config = self.check_c_agent_record(record)
-        self.assertEqual(len(host.raw_messages), C_STEPS)
-        self.assertTrue(all(s["decision"] == "invalid_reply_or_execution_failure" for s in config["steps"]))
-
-    def test_c_agent_experience_carries_over(self):
-        """Round 1 writes experience cards into /state; round 2 (same data, state carried over) starts from them."""
-        if "C" not in TASKS:
-            self.skipTest("C not selected")
-        train = [l for l in (DATA / "C" / "public" / "train.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
-        val = [l for l in (DATA / "C" / "public" / "validation.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+        train = [l for l in (DATA / "C" / "public" / "train.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()][:800]
+        val = [l for l in (DATA / "C" / "public" / "validation.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()][:300]
         first, second = self.run_rounds("C", [(train, val), (train, val)])
-        for record in (first, second):
-            self.check_c_agent_record(record)
-        self.assertGreater(first["configuration"]["experience"]["new_events_this_run"], 0)
-        self.assertEqual(first["configuration"]["experience"]["errors"], [])
-        self.assertEqual(second["configuration"]["experience"]["errors"], [])
+        self.assertEqual(sorted(first["configuration"]["candidates"]), ["continue", "parent", "pick", "tail_pick"])
+        self.assertEqual(second["configuration"]["candidates"], ["parent"])
+        self.assertEqual(second["configuration"]["choice"], "parent")
+        self.assertEqual(second["configuration"]["data"]["train_new_rows"], 0)
+
+    def test_c_new_rows_in_memory_weights_and_guards(self):
+        """v1.7 C: round 2 with new rows trains c_new_x5/15/30_pick via in-memory weights and judges on new val rows."""
+        if "C" not in TASKS:
+            self.skipTest("C not selected")
+        all_tr = [l for l in (DATA / "C" / "public" / "train.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+        all_va = [l for l in (DATA / "C" / "public" / "validation.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+        first, second = self.run_rounds("C", [(all_tr[:800], all_va[:300]), (all_tr[:1100], all_va[:420])])
+        cfg2 = second["configuration"]
+        self.assertEqual(sorted(cfg2["candidates"]), ["c_new_x15_pick", "c_new_x30_pick", "c_new_x5_pick", "parent"])
+        self.assertEqual(cfg2["judged_on"], "new_validation_rows")
+        self.assertEqual(cfg2["data"]["epoch_selection"], "new_validation_rows")
+        self.assertEqual(cfg2["new_data_weight"], [5, 15, 30])
+        self.assertIn("nasa_guard", cfg2)
+        self.assertIn("mae_guard_new", cfg2)
 
     def test_second_round_trains_new_data_candidates(self):
         """Round 1 leaves the seen training ids in its state; round 2 (training = old rows + half of the public
@@ -191,6 +180,9 @@ class ContestImageTest(unittest.TestCase):
                 (tmp / "train2.jsonl").write_text("\n".join(train + val[:half]) + "\n", encoding="utf-8")
                 (tmp / "val2.jsonl").write_text("\n".join(val[half:]) + "\n", encoding="utf-8")
                 records = []
+                env = self.env(tmp)
+                if key == "A":
+                    env["ARS_A_DRIFT_ADAPTER"] = "0"  # This test covers the legacy new-data candidates.
                 for round_index in (1, 2):
                     frame = start_frame(key, tmp / "previous")
                     frame["round_index"] = round_index
@@ -201,7 +193,7 @@ class ContestImageTest(unittest.TestCase):
                     host = Host(frame, fake_model(True))
                     with open(tmp / f"stderr{round_index}.txt", "w", encoding="utf-8") as err:
                         process = subprocess.Popen([sys.executable, str(APP / "harness.py"), "train"], cwd=APP,
-                                                   env=self.env(tmp), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                                   env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                                    stderr=err, text=True)
                         thread = host.serve(process)
                         process.wait(timeout=900)
@@ -224,9 +216,9 @@ class ContestImageTest(unittest.TestCase):
                     self.assertIsNotNone(cal)
                     self.assertEqual(cal["new_rows"], half)
                     self.assertEqual(cal["updates"], 20)
-                else:                                                      # B uses the v1.2 new-rows candidates
-                    self.assertIn("new_x10", second["candidates"])
-                    self.assertIn("new_x30", second["candidates"])
+                else:                                                      # B uses the v1.5 2x2 stage candidates
+                    for cname in ("s20_cont", "s20_pick", "s50_cont", "s50_pick"):
+                        self.assertIn(cname, second["candidates"])
                     self.assertEqual(second["data"]["validation_new_rows"], 0)   # these rows were validated in round 1
                     self.assertEqual(second["judged_on"], "all_validation_rows")
                 if key == "A":
@@ -262,10 +254,7 @@ class ContestImageTest(unittest.TestCase):
                 stderr = (tmp / f"stderr{index}.txt").read_text(encoding="utf-8")
                 self.assertIsNone(host.failure, stderr[-3000:])
                 self.assertEqual(process.returncode, 0, stderr[-3000:])
-                if key == "C":
-                    self.assertTrue(1 <= len(host.raw_messages) <= C_STEPS)    # one planner call per agent turn
-                else:
-                    self.assertEqual(len(host.raw_messages), 1)                # one model call every round
+                self.assertEqual(len(host.raw_messages), 1)                    # one model call every round
                 records.append(host.record)
         return records
 
@@ -286,7 +275,9 @@ class ContestImageTest(unittest.TestCase):
         new_val = [new[i] for i in order[round(0.32 * len(new)):round(0.40 * len(new))]]
         records = self.run_rounds("B", [(train, old_val), (train, old_val), (train + new_train, old_val + new_val)])
         first, second, third = (r["configuration"] for r in records)
-        self.assertIn("cap1.0", first["candidates"])                         # round 1 still improves from the baseline
+        self.assertIn("clean_q40_cont", first["candidates"])                 # round 1 includes q40 clean-base candidates
+        self.assertIn("clean_q40_pick", first["candidates"])
+        self.assertIn("cap1.0", first["candidates"])                         # full-base safety net retained
         self.assertEqual(second["data"]["train_new_rows"], 0)
         self.assertEqual(second["candidates"], ["parent"])                    # no new data -> no training
         self.assertEqual(second["choice"], "parent")
@@ -294,12 +285,187 @@ class ContestImageTest(unittest.TestCase):
         self.assertEqual(third["data"]["train_new_rows"], len(new_train))
         self.assertEqual(third["data"]["validation_new_rows"], len(new_val))
         self.assertEqual(third["judged_on"], "new_validation_rows")
-        self.assertIn("new_x10", third["candidates"])
-        self.assertIn("new_x30", third["candidates"])
-        self.assertIn(third["choice"], ("new_x10", "new_x30"))                # the unseen bearing is learned
+        for cname in ("s20_cont", "s20_pick", "s50_cont", "s50_pick"):
+            self.assertIn(cname, third["candidates"])
+        self.assertIn(third["choice"], ("s20_cont", "s20_pick", "s50_cont", "s50_pick"))
         self.assertIn("新验证样本", records[2]["reason"])
         print(f"\nB rounds: {[c['choice'] for c in (first, second, third)]}; round 3 {records[2]['reason'][:260]}",
               file=sys.stderr)
+
+    def test_b_five_round_three_buckets_replay_stage_guard_and_no_quiet_rollback(self):
+        """Full 5-round chained B test WITH real static artifact restoration (artifact_read_request):
+        R1 strictly selects clean_q40_* -> R2 quiet round keeps parent -> R3 short bearing Bearing2_4 (4 new val rows)
+        selects epoch on new val & adopts -> R4 medium bearing Bearing1_4 replays R3, checks stage_r03 guard & adopts ->
+        R5 quiet round (with static baseline in artifacts!) MUST keep parent and NEVER roll back to static."""
+        if "B" not in TASKS:
+            self.skipTest("B not selected")
+        import base64
+        import hashlib
+        import random
+        train = [l for l in (DATA / "B" / "public" / "train.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+        val = [l for l in (DATA / "B" / "public" / "validation.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+        b24 = [l for l in val if json.loads(l)["meta"]["bearing"] == "Bearing2_4"]
+        b14 = [l for l in val if json.loads(l)["meta"]["bearing"] == "Bearing1_4"]
+        b34 = [l for l in val if json.loads(l)["meta"]["bearing"] == "Bearing3_4"]
+        rng = random.Random(7)
+        o24 = list(range(len(b24))); rng.shuffle(o24)
+        o14 = list(range(len(b14))); rng.shuffle(o14)
+        s1_tr, s1_va, s1_base_va = [b24[i] for i in o24[:16]], [b24[i] for i in o24[16:20]], [b24[i] for i in o24[20:]]
+        s2_tr, s2_va, s2_base_va = [b14[i] for i in o14[:40]], [b14[i] for i in o14[40:50]], [b14[i] for i in o14[50:]]
+        base_va = b34 + s1_base_va + s2_base_va
+
+        plan = [
+            (train, base_va),
+            (train, base_va),
+            (train + s1_tr, base_va + s1_va),
+            (train + s1_tr + s2_tr, base_va + s1_va + s2_va),
+            (train + s1_tr + s2_tr, base_va + s1_va + s2_va),   # R5 quiet round after R4!
+        ]
+
+        def receipt_for(aid, ckpt_path):
+            raw = Path(ckpt_path).read_bytes()
+            f_sha = "sha256:" + hashlib.sha256(raw).hexdigest()
+            files = [{"path": "checkpoint.npz", "sha256": f_sha, "size_bytes": len(raw)}]
+            desc = {"checkpoint_paths": ["checkpoint.npz"], "code_paths": [],
+                    "predict_argv": ["python3", "/app/harness.py", "predict"]}
+            enc = json.dumps({"files": files, "artifact": desc}, allow_nan=False, sort_keys=True, separators=(",", ":")).encode()
+            return {"artifact_id": aid, "artifact_sha256": "sha256:" + hashlib.sha256(enc).hexdigest(),
+                    "artifact": desc, "files": files}, f_sha
+
+        records = []
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            art_store = {}
+            static_ckpt = tmp / "static_base.npz"
+            static_ckpt.write_bytes((DATA / "B" / "checkpoint.npz").read_bytes())
+            art_store["baseline-B"] = static_ckpt
+            cur_aid = "baseline-B"
+
+            class RealArtifactHost(Host):
+                def _serve(self, process):
+                    process.stdin.write(json.dumps(self.start, ensure_ascii=False) + "\n")
+                    process.stdin.flush()
+                    uploads = {}
+                    while True:
+                        line = process.stdout.readline()
+                        if not line:
+                            raise RuntimeError("participant closed stdout")
+                        frame = json.loads(line)
+                        kind = frame.get("type")
+                        if kind == "round_failed":
+                            raise RuntimeError("participant failed: " + str(frame.get("error")))
+                        if kind == "round_complete":
+                            self.record = frame["record"]
+                            process.stdin.write(json.dumps({"type": "round_ack", "accepted": True}) + "\n")
+                            process.stdin.flush()
+                            process.stdin.close()
+                            return
+                        if kind == "history_request":
+                            reply = {"type": "history_response", "id": frame["id"], "records": self.history}
+                        elif kind == "model_request":
+                            self.raw_messages.append(frame["messages"])
+                            resp = self.model(frame["messages"], {})
+                            cid = resp.pop("request_id")
+                            reply = {"type": "model_response", "id": frame["id"], "call_id": cid, "response": resp}
+                        elif kind == "artifact_read_request":
+                            raw = art_store[frame["artifact_id"]].read_bytes()
+                            off, ln = frame["offset"], frame["length"]
+                            chunk = raw[off:off + ln]
+                            reply = {"type": "artifact_read_response", "id": frame["id"],
+                                     "data_base64": base64.b64encode(chunk).decode(), "eof": off + len(chunk) >= len(raw)}
+                        elif kind == "upload_begin_request":
+                            uid = str(len(uploads)); uploads[uid] = {it["path"]: bytearray() for it in frame["files"]}
+                            reply = {"type": "upload_begin_response", "id": frame["id"], "upload_id": uid}
+                        elif kind == "upload_chunk_request":
+                            buf = uploads[frame["upload_id"]][frame["path"]]
+                            buf.extend(base64.b64decode(frame["data_base64"]))
+                            reply = {"type": "upload_chunk_response", "id": frame["id"], "offset": len(buf)}
+                        elif kind == "upload_finish_request":
+                            reply = {"type": "upload_finish_response", "id": frame["id"], "upload_id": frame["upload_id"]}
+                        elif kind == "candidate_request":
+                            reply = {"type": "candidate_response", "id": frame["id"],
+                                     "artifact_id": f"art-r{self.start['round_index']}", "summary": {"metrics": {}}}
+                        elif kind == "state_request":
+                            reply = {"type": "state_response", "id": frame["id"], "state_sha256": "sha256:" + "0" * 64}
+                        else:
+                            raise RuntimeError(f"unexpected {kind}")
+                        process.stdin.write(json.dumps(reply, ensure_ascii=False) + "\n")
+                        process.stdin.flush()
+
+            (tmp / "previous").mkdir()
+            for index, (tr_lines, va_lines) in enumerate(plan, 1):
+                (tmp / "previous" / "checkpoint.npz").write_bytes(art_store[cur_aid].read_bytes())
+                (tmp / f"train{index}.jsonl").write_text("\n".join(tr_lines) + "\n", encoding="utf-8")
+                (tmp / f"val{index}.jsonl").write_text("\n".join(va_lines) + "\n", encoding="utf-8")
+                frame = start_frame("B", tmp / "previous")
+                par_rec, par_fsha = receipt_for(cur_aid, tmp / "previous" / "checkpoint.npz")
+                frame["round_index"] = index
+                frame["parent_checkpoint_sha256"] = par_fsha
+                frame["parent_artifact"] = par_rec
+                frame["artifacts"] = [receipt_for(k, v)[0] for k, v in art_store.items()]
+                proj = frame["task_contract"]["public_projection"]
+                proj["train_path"], proj["validation_path"] = str(tmp / f"train{index}.jsonl"), str(tmp / f"val{index}.jsonl")
+                if index > 1:
+                    frame["state_path"] = str(tmp / "work" / f"rsi-round-{index - 1:02d}" / "state")
+                host = RealArtifactHost(frame, fake_model(True))
+                with open(tmp / f"stderr{index}.txt", "w", encoding="utf-8") as err:
+                    proc = subprocess.Popen([sys.executable, str(APP / "harness.py"), "train"], cwd=APP,
+                                            env=self.env(tmp), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                            stderr=err, text=True)
+                    th = host.serve(proc)
+                    proc.wait(timeout=300)
+                    th.join(timeout=30)
+                stderr = (tmp / f"stderr{index}.txt").read_text(encoding="utf-8")
+                self.assertIsNone(host.failure, stderr[-3000:])
+                self.assertEqual(proc.returncode, 0, stderr[-3000:])
+                self.assertEqual(len(host.raw_messages), 1)
+                records.append(host.record)
+                choice = host.record["configuration"]["choice"]
+                if choice not in ("parent", "static"):
+                    new_aid = host.record["selected_artifact_id"]
+                    ckpt = tmp / "work" / f"rsi-round-{index:02d}" / "candidates" / choice / "checkpoint.npz"
+                    self.assertTrue(ckpt.is_file())
+                    saved = tmp / f"saved_{index}.npz"
+                    saved.write_bytes(ckpt.read_bytes())
+                    art_store[new_aid] = saved
+                    cur_aid = new_aid
+                elif choice == "static":
+                    cur_aid = "baseline-B"
+
+            c1, c2, c3, c4, c5 = (r["configuration"] for r in records)
+            # R1 must strictly select clean_q40_*!
+            self.assertIn(c1["choice"], ("clean_q40_cont", "clean_q40_pick"))
+            # R2 quiet round keeps parent without loading static
+            self.assertEqual(c2["choice"], "parent")
+            self.assertEqual(c2["candidates"], ["parent"])
+            # R3 adopts on 4 new validation rows & uses new-val subset for pick!
+            self.assertIn(c3["choice"], ("s20_cont", "s20_pick", "s50_cont", "s50_pick"))
+            self.assertTrue((tmp / "work" / "rsi-round-03" / "val_cur_new.jsonl").is_file())
+            # R4 replays R3, checks stage_r03 guard with static reference, and adopts!
+            plan4 = c4["data"].get("b_stage_plan")
+            self.assertIsNotNone(plan4)
+            self.assertIn("r03", plan4["prev_stage_mults"])
+            self.assertGreaterEqual(plan4["prev_stage_mults"]["r03"], 2)
+            self.assertIn("stage_r03", records[3]["reason"])
+            self.assertIn("static", c4["candidates"])
+            self.assertIn(c4["choice"], ("s20_cont", "s20_pick", "s50_cont", "s50_pick"))
+            # R5 quiet round AFTER R4 MUST keep parent and NEVER roll back to static!
+            self.assertEqual(c5["choice"], "parent")
+            self.assertEqual(c5["candidates"], ["parent"])
+            self.assertNotEqual(records[4]["selected_artifact_id"], "baseline-B")
+            self.assertEqual(records[4]["selected_artifact_id"], records[3]["selected_artifact_id"])
+
+            # Predict must serve the final chained checkpoint cleanly
+            rows = [json.loads(l) for l in s2_va[:3]]
+            payload = "".join(json.dumps({"task": "regression", "inputs": r["inputs"]}) + "\n" for r in rows)
+            pred_env = self.env(tmp / "pred5")
+            pred_env["CONTEST_ARTIFACT_PATH"] = str(art_store[cur_aid])
+            out = subprocess.run([sys.executable, str(APP / "harness.py"), "predict"], cwd=APP,
+                                 env=pred_env, input=payload, capture_output=True, text=True, timeout=60)
+            self.assertEqual(out.returncode, 0, out.stderr[-2000:])
+            self.assertEqual(len(out.stdout.strip().splitlines()), 3)
+            print(f"\nB 5-round chained (with static): {[c['choice'] for c in (c1, c2, c3, c4, c5)]}; R4 plan={plan4}",
+                  file=sys.stderr)
 
     def test_a_same_period_adopted_resumes_and_predicts(self):
         """When same_period wins on A, submit_candidate uploads its checkpoint with calibration metadata,
@@ -321,7 +487,7 @@ class ContestImageTest(unittest.TestCase):
             txt = txt.replace("ADOPT_PROBABILITY = 0.90", "ADOPT_PROBABILITY = 0.0")
             txt = txt.replace('GUARD = {"classification": ("accuracy", 0.02)', 'GUARD = {"classification": ("accuracy", 1.0)')
             txt = txt.replace("better(task, metrics[name][primary], base[primary])", "True")
-            txt = txt.replace("candidates = candidate_policies(", "candidates = [] if rnd.round_index == 2 else candidate_policies(")
+            txt = txt.replace("raw_cands = candidate_policies(", "raw_cands = [] if rnd.round_index == 2 else candidate_policies(")
             cs_file.write_text(txt, encoding="utf-8")
 
             (tmp / "previous").mkdir()
@@ -346,7 +512,8 @@ class ContestImageTest(unittest.TestCase):
                 host = Host(frame, fake_model(True))
                 with open(tmp / f"err{round_index}.txt", "w", encoding="utf-8") as err:
                     proc = subprocess.Popen([sys.executable, str(app_copy / "harness.py"), "train"], cwd=app_copy,
-                                            env=self.env(tmp), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err, text=True)
+                                            env=dict(self.env(tmp), ARS_A_DRIFT_ADAPTER="0"),
+                                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err, text=True)
                     th = host.serve(proc)
                     proc.wait(timeout=300)
                     th.join(timeout=30)
@@ -370,6 +537,66 @@ class ContestImageTest(unittest.TestCase):
                 if round_index == 3:
                     self.assertIn("continue", host.record["configuration"]["candidates"])
                     self.assertIn("same_period", host.record["configuration"]["candidates"])
+
+    def test_a_drift_adapter_adopted_resumes_and_predicts(self):
+        """Round 1 migrates to the dual-view drift adapter, Round 2 with no new data skips retraining,
+        Round 3 with new data resumes the migrated checkpoint into multi-batch dual_hybrid, and predict
+        serves the migrated checkpoint identically to Model.load."""
+        if "A" not in TASKS:
+            self.skipTest("A not in TASKS")
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            (tmp / "previous").mkdir()
+            (tmp / "previous" / "checkpoint.npz").write_bytes((DATA / "A" / "checkpoint.npz").read_bytes())
+            train = [l for l in (DATA / "A" / "public" / "train.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+            val = [l for l in (DATA / "A" / "public" / "validation.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+            half = len(val) // 2
+
+            for round_index, tr_lines, va_lines in [
+                (1, train, val),
+                (2, train, val),
+                (3, train + val[:half], val[half:]),
+            ]:
+                (tmp / f"tr{round_index}.jsonl").write_text("\n".join(tr_lines) + "\n", encoding="utf-8")
+                (tmp / f"va{round_index}.jsonl").write_text("\n".join(va_lines) + "\n", encoding="utf-8")
+                frame = start_frame("A", tmp / "previous")
+                frame["round_index"] = round_index
+                proj = frame["task_contract"]["public_projection"]
+                proj["train_path"], proj["validation_path"] = str(tmp / f"tr{round_index}.jsonl"), str(tmp / f"va{round_index}.jsonl")
+                if round_index > 1:
+                    frame["state_path"] = str(tmp / "work" / f"rsi-round-{round_index - 1:02d}" / "state")
+                host = Host(frame, fake_model(True))
+                with open(tmp / f"err{round_index}.txt", "w", encoding="utf-8") as err:
+                    proc = subprocess.Popen([sys.executable, str(APP / "harness.py"), "train"], cwd=APP,
+                                            env=self.env(tmp), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err, text=True)
+                    th = host.serve(proc)
+                    proc.wait(timeout=300)
+                    th.join(timeout=30)
+                stderr = (tmp / f"err{round_index}.txt").read_text(encoding="utf-8")
+                self.assertIsNone(host.failure, stderr[-3000:])
+                self.assertEqual(proc.returncode, 0, stderr[-3000:])
+                cfg = host.record["configuration"]
+                if round_index == 1:
+                    self.assertIn(cfg["choice"], ("viewA_ridge_b50", "viewA_ridge_b75"))
+                    self.assertEqual(host.record["selected_artifact_id"], "model-test-1")
+                    adopted_ckpt = tmp / "work" / "rsi-round-01" / "candidates" / cfg["choice"] / "checkpoint.npz"
+                    self.assertTrue(adopted_ckpt.is_file())
+                    (tmp / "previous" / "checkpoint.npz").write_bytes(adopted_ckpt.read_bytes())
+                    sample_rows = [json.loads(l) for l in va_lines[:5]]
+                    payload = "".join(json.dumps({"task": "classification", "inputs": r["inputs"]}) + "\n" for r in sample_rows)
+                    pred_env = self.env(tmp / "pred")
+                    pred_env["CONTEST_ARTIFACT_PATH"] = str(adopted_ckpt)
+                    out = subprocess.run([sys.executable, str(APP / "harness.py"), "predict"], cwd=APP,
+                                         env=pred_env, input=payload, capture_output=True, text=True, timeout=60)
+                    self.assertEqual(out.returncode, 0, out.stderr[-2000:])
+                    self.assertEqual(len(out.stdout.strip().splitlines()), 5)
+                if round_index == 2:
+                    self.assertTrue(cfg["data"]["gas_drift_adapter"]["skipped_no_new_data"])
+                    self.assertEqual(cfg["choice"], "parent")
+                if round_index == 3:
+                    self.assertEqual(cfg["data"]["gas_drift_adapter"]["regime"], "multi_batch")
+                    self.assertIn("dual_hybrid_beq", cfg["candidates"])
+                    self.assertIn("viewB_hybrid", cfg["candidates"])
 
     def test_model_veto_keeps_parent(self):
         record, _ = self.run_round(TASKS[0], agree=False)
@@ -458,6 +685,48 @@ class NewRowsDecisionTest(unittest.TestCase):
         choice, _ = self.cs.decide_on_new_rows("regression", 0, y, {"parent": parent, "forgot": forgot}, 3, new)
         self.assertEqual(choice, "parent")
 
+    def test_per_stage_independent_guard_blocks_forgetting_even_when_base_improves(self):
+        import numpy as np
+        rng = np.random.default_rng(1)
+        # 1600 base rows + 4 stage_r05 rows + 20 cur new rows
+        y_base = rng.uniform(500, 1500, 1600)
+        y_r05 = np.array([10.0, 20.0, 30.0, 40.0])
+        y_new = rng.uniform(50, 250, 20)
+        y = np.concatenate([y_base, y_r05, y_new])
+        m_base = np.r_[np.ones(1600, bool), np.zeros(4, bool), np.zeros(20, bool)]
+        m_r05 = np.r_[np.zeros(1600, bool), np.ones(4, bool), np.zeros(20, bool)]
+        m_new = np.r_[np.zeros(1600, bool), np.zeros(4, bool), np.ones(20, bool)]
+
+        parent = y + np.r_[rng.normal(0, 650, 1600), np.array([40.0, -40.0, 40.0, -40.0]), rng.normal(500, 30, 20)]
+        # forgot_r05 IMPROVES the 1600 base rows (650 -> 600) AND crushes new rows, so pooled old-row RMSE improves,
+        # YET it destroys the 4-row stage_r05 slice (RMSE 40 -> 250)! Independent stage guard MUST reject it!
+        forgot_r05 = y + np.r_[rng.normal(0, 600, 1600), np.array([250.0, 250.0, 250.0, 250.0]), rng.normal(20, 10, 20)]
+        good = y + np.r_[rng.normal(0, 610, 1600), np.array([42.0, -42.0, 42.0, -42.0]), rng.normal(25, 10, 20)]
+
+        choice, table = self.cs.decide_on_new_rows(
+            "regression", 0, y, {"parent": parent, "forgot_r05": forgot_r05, "good": good}, 8, m_new,
+            stage_masks={"stage_r05": m_r05}, base_mask=m_base,
+        )
+        self.assertEqual(choice, "good")
+        self.assertFalse(table["forgot_r05"]["guard_ok"])
+        self.assertIn("stage_r05", table["forgot_r05"]["failed_guards"])
+        self.assertTrue(table["good"]["guard_ok"])
+        self.assertTrue(table["good"]["passes"])
+        choice_only_forgot, _ = self.cs.decide_on_new_rows(
+            "regression", 0, y, {"parent": parent, "forgot_r05": forgot_r05}, 8, m_new,
+            stage_masks={"stage_r05": m_r05}, base_mask=m_base,
+        )
+        self.assertEqual(choice_only_forgot, "parent")
+
+        # Even if static happens to score well on cur new rows, decide_on_new_rows must NEVER select "static"!
+        lucky_static = y + np.r_[rng.normal(0, 600, 1600), np.array([250.0, 250.0, 250.0, 250.0]), rng.normal(5, 5, 20)]
+        choice_with_static, tbl_s = self.cs.decide_on_new_rows(
+            "regression", 0, y, {"parent": parent, "static": lucky_static}, 8, m_new,
+            stage_masks={"stage_r05": m_r05}, base_mask=m_base,
+        )
+        self.assertEqual(choice_with_static, "parent")
+        self.assertFalse(tbl_s["static"]["passes"])
+
 
 class HelperTest(unittest.TestCase):
     """The new-data and class-weighting helpers, imported from the app directory."""
@@ -538,6 +807,44 @@ class HelperTest(unittest.TestCase):
             self.assertEqual(m2.meta["steps"], parent.meta["steps"] + 20)
             self.assertTrue(np.all(np.isfinite(m2.predict(tr["x"][:5]))))
 
+
+    def test_b_clean_base_and_three_bucket_stage_writer(self):
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            # 100 base rows (answers 10..1000) + 4 prev_stage rows (answers 20..50) + 5 cur_stage rows (answers 1500!)
+            rows = (
+                [{"id": f"b{i}", "inputs": {"x": i}, "answer": float((i + 1) * 10)} for i in range(100)]
+                + [{"id": f"p{i}", "inputs": {"x": i}, "answer": float(20 + i * 10)} for i in range(4)]
+                + [{"id": f"c{i}", "inputs": {"x": i}, "answer": float(100 + i * 20)} for i in range(5)]
+            )
+            tr_file = tmp / "tr.jsonl"
+            tr_file.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+            base_keys = {self.cs.row_key(f"b{i}") for i in range(100)}
+            prev_keys = [self.cs.row_key(f"p{i}") for i in range(4)]
+            cur_keys = {self.cs.row_key(f"c{i}") for i in range(5)}
+
+            # Clean base with cutoff=700 keeps 70 rows (>= 64)
+            clean_p, kept = self.cs.write_b_clean_base(tr_file, base_keys, 700.0, tmp / "clean.jsonl")
+            self.assertIsNotNone(clean_p)
+            self.assertEqual(kept, 70)
+
+            # 3-bucket writer: base filtered to 70, prev stage replayed, cur stage x10, all IDs unique
+            out_p, info = self.cs.write_b_stage_train(
+                tr_file, base_keys, 700.0, [{"round": 5, "keys": prev_keys, "max_y": 50.0}],
+                cur_keys, 10, tmp / "stage.jsonl",
+            )
+            self.assertIsNotNone(out_p)
+            self.assertEqual(info["base_clean_rows"], 70)
+            self.assertGreaterEqual(info["prev_stage_mults"]["r05"], 2)
+            self.assertEqual(info["cur_mult"], 10)
+            written_ids = [json.loads(l)["id"] for l in Path(out_p).read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(written_ids), len(set(written_ids)))
+            # Adaptive cutoff raised to 1000 keeps all 100 base rows
+            out_p2, info2 = self.cs.write_b_stage_train(
+                tr_file, base_keys, 1000.0, [{"round": 5, "keys": prev_keys, "max_y": 50.0}],
+                cur_keys, 10, tmp / "stage2.jsonl",
+            )
+            self.assertEqual(info2["base_clean_rows"], 100)
 
     def test_clip_utf8_respects_sdk_byte_limit(self):
         heavy = "中文理由测试" * 400

@@ -30,7 +30,31 @@ def json_value(raw):
     return json.loads(raw, object_pairs_hook=unique_object, parse_constant=reject)
 
 
-def flatten(inputs):
+_GAS_PATHS = [
+    json.dumps([("key", "features"), ("index", i)], separators=(",", ":"))
+    for i in range(128)
+]
+_CMAPSS_PATHS = [
+    json.dumps([("key", key), ("index", i)], separators=(",", ":"))
+    for key, size in (("sensors", 21), ("settings", 3))
+    for i in range(size)
+]
+
+
+def flatten(inputs, *, gas=False, cmapss=False):
+    # The A contract names the same 128 positions on every row, including during
+    # prediction. Reuse only their names; all feature values are still validated.
+    if gas and isinstance(inputs, dict) and len(inputs) == 1:
+        vector = inputs.get("features")
+        if (isinstance(vector, list) and len(vector) == len(_GAS_PATHS) and
+                all(type(x) in (int, float) and math.isfinite(x) for x in vector)):
+            return _GAS_PATHS.copy(), [float(x) for x in vector]
+    if cmapss and isinstance(inputs, dict) and len(inputs) == 2:
+        sensors, settings = inputs.get("sensors"), inputs.get("settings")
+        if isinstance(sensors, list) and len(sensors) == 21 and isinstance(settings, list) and len(settings) == 3:
+            vector = sensors + settings  # Same order as the generic traversal's sorted field names.
+            if all(type(x) in (int, float) and math.isfinite(x) for x in vector):
+                return _CMAPSS_PATHS.copy(), [float(x) for x in vector]
     paths, values = [], []
     def visit(value, path, depth):
         if depth > 16:
@@ -62,6 +86,7 @@ def read_dataset(path, task, classes=None, expected_paths=None):
     ids, features, targets = [], [], []
     seen = set()
     paths = expected_paths
+    cmapss = task == "regression" and (paths is None or paths == _CMAPSS_PATHS)
     for number, line in enumerate(raw.decode("utf-8").splitlines(), 1):
         if not line.strip():
             continue
@@ -71,7 +96,7 @@ def read_dataset(path, task, classes=None, expected_paths=None):
         identity = row["id"]
         if not isinstance(identity, str) or not identity or identity in seen:
             raise ValueError(f"line {number}: sample IDs must be nonempty and unique")
-        current_paths, values = flatten(row["inputs"])
+        current_paths, values = flatten(row["inputs"], gas=(task == "classification"), cmapss=cmapss)
         if paths is None:
             paths = current_paths
         if current_paths != paths:

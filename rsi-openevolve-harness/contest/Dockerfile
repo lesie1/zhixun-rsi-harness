@@ -1,4 +1,4 @@
-# 智训引擎 · 工业模型自进化 Harness，比赛镜像 v1。
+# 智训引擎 · 工业模型自进化 Harness，最终定稿镜像 zhixun-rsi:a6-b7-c-supported。
 # 构建上下文由 contest/build_context.sh 生成（sdk/ + app/）。镜像里没有密钥、数据和模型权重。
 FROM python:3.12-slim-bookworm
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
